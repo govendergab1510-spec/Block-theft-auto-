@@ -1,0 +1,168 @@
+# Put this file at:  .github/workflows/build.yml
+# Run it from the repo's Actions tab -> "BTA Bedrock to Java" -> Run workflow.
+#
+# What it does
+#   1. Downloads the .mcworld / .zip from the link you give it
+#   2. Finds the world folder (the one with level.dat)
+#   3. Converts it Bedrock -> Java with Chunker (official CLI from HiveGamesOSS/Chunker)
+#   4. Zips the Java world and publishes it as a GitHub Release (up to 2 GiB per file;
+#      bigger zips are split into 1900 MB parts automatically)
+#
+# What it can NOT do
+#   Chunker converts the WORLD only (blocks, biomes, tile entities, level settings).
+#   Add-on content (custom entities such as cars/NPCs/animals, custom blocks and items,
+#   JavaScript scripts for police/stars/missions/casino) has no Java equivalent and is lost.
+#
+# Notes
+#   - workupload.com has a bot check, so the download step for it is best-effort and may fail.
+#     Most reliable: put the file on Google Drive / Dropbox / a GitHub Release and paste that link.
+#   - Releases in a PUBLIC repo are public. Use a private repo if you don't have the author's OK
+#     to redistribute the map.
+#   - Release assets don't use the 500 MB Actions artifact quota, which is why this doesn't use
+#     upload-artifact.
+
+name: BTA Bedrock to Java
+
+on:
+  workflow_dispatch:
+    inputs:
+      download_url:
+        description: "Link to the .mcworld or .zip (direct link, Google Drive, Dropbox, or workupload)"
+        required: true
+        default: "https://workupload.com/file/DRt7WwX7Hsh"
+      java_format:
+        description: "Chunker Java output format (the log prints the valid list if this one is wrong)"
+        required: true
+        default: "JAVA_1_21"
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      DL_URL: ${{ inputs.download_url }}
+      JAVA_FORMAT: ${{ inputs.java_format }}
+
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h /
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download the world / addon
+        run: |
+          set -euo pipefail
+          mkdir -p input
+          cd input
+          URL="$DL_URL"
+          UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+          if [[ "$URL" == *workupload.com/file/* ]]; then
+            ID=$(echo "$URL" | sed -E 's#.*/file/([A-Za-z0-9]+).*#\1#')
+            echo "workupload file id: $ID (best effort, the site has a bot check)"
+            DIRECT=$(curl -fsSL -A "$UA" "https://workupload.com/api/file/getDownloadServer/$ID" | jq -r '.data.url // empty' || true)
+            if [ -z "$DIRECT" ]; then
+              echo "::error::workupload blocked the automatic download. Re-upload the file to Google Drive, Dropbox or a GitHub Release and run this again with that link."
+              exit 1
+            fi
+            URL="$DIRECT"
+          elif [[ "$URL" == *drive.google.com* ]]; then
+            pip install -q gdown
+            gdown --fuzzy "$URL" -O addon.bin
+            URL=""
+          elif [[ "$URL" == *dropbox.com* ]]; then
+            URL="${URL/dl=0/dl=1}"
+          fi
+
+          if [ -n "$URL" ]; then
+            curl -L --fail --retry 5 --retry-delay 5 -A "$UA" -o addon.bin "$URL"
+          fi
+
+          ls -lh addon.bin
+          file addon.bin
+
+      - name: Unpack and find the world
+        run: |
+          set -euo pipefail
+          mkdir -p extracted
+          unzip -q input/addon.bin -d extracted
+
+          # a zip that contains .mcworld / .zip files inside: unpack those too
+          find extracted -type f \( -iname '*.mcworld' -o -iname '*.zip' \) | while read -r f; do
+            d="${f%.*}_unpacked"
+            mkdir -p "$d"
+            unzip -q -o "$f" -d "$d" || true
+          done
+
+          echo "level.dat files found:"
+          find extracted -name level.dat -not -path '*/db/*' || true
+
+          LEVEL=$(find extracted -name level.dat -not -path '*/db/*' | head -n1 || true)
+          if [ -z "$LEVEL" ]; then
+            echo "::error::No level.dat found. This file is only an add-on (.mcaddon/.mcpack) with no world inside, so there is nothing for Chunker to convert."
+            exit 1
+          fi
+
+          WORLD_DIR=$(dirname "$LEVEL")
+          echo "WORLD_DIR=$WORLD_DIR" >> "$GITHUB_ENV"
+          echo "World folder: $WORLD_DIR"
+          du -sh "$WORLD_DIR"
+
+      - name: Get Chunker CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir chunker
+          gh release download --repo HiveGamesOSS/Chunker --pattern 'chunker-cli-*.jar' --dir chunker
+          ls -l chunker
+          echo "CHUNKER_JAR=$(ls chunker/chunker-cli-*.jar | head -n1)" >> "$GITHUB_ENV"
+
+      - name: List valid output formats
+        run: |
+          java -jar "$CHUNKER_JAR" -f '?' || true
+
+      - name: Convert Bedrock to Java
+        run: |
+          set -euo pipefail
+          java -Xmx5G -jar "$CHUNKER_JAR" -i "$WORLD_DIR" -f "$JAVA_FORMAT" -o out
+          du -sh out
+          ls out | head -30
+
+      - name: Zip the Java world
+        run: |
+          set -euo pipefail
+          NAME="BTA-Java-World"
+          (cd out && zip -r -q "../$NAME.zip" .)
+          SIZE=$(stat -c %s "$NAME.zip")
+          echo "zip size: $SIZE bytes"
+          if [ "$SIZE" -gt 2000000000 ]; then
+            echo "Bigger than the 2 GiB release limit, splitting into 1900 MB parts"
+            rm "$NAME.zip"
+            command -v 7z >/dev/null || sudo apt-get install -y p7zip-full
+            (cd out && 7z a -tzip -v1900m "../$NAME.zip" . > /dev/null)
+          fi
+          ls -lh BTA-Java-World.zip*
+
+      - name: Publish as a GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="bta-java-$(date -u +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" BTA-Java-World.zip* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "BTA Java world $TAG" \
+            --notes "World converted from Bedrock to Java with Chunker ($JAVA_FORMAT). Add-on content (custom entities, items, scripts) is not included."
+          echo "Done: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+          
